@@ -135,3 +135,43 @@ def test_stale_memory_transaction_never_overwrites_a_concurrent_commit():
     assert only.payload == {"name": "kept"}
     store.ack(only)
     assert store.claim("catalogue", event_name(Discovered)) is None
+
+
+def test_application_facts_share_the_transaction_with_root_facts(backend):
+    store, work, _ = backend
+    name = event_name(Discovered)
+    with work() as writer:
+        writer.record(Discovered("discard"))
+        writer.rollback()
+        comet = Comet(name="new")
+        writer.comets.add(comet)
+        comet.record(Discovered("aggregate"))
+        writer.record(Discovered("application"))
+        assert store.claim("reader", name) is None
+        writer.commit()
+        writer.commit()
+    observed = []
+    while delivery := store.claim("reader", name):
+        observed.append(delivery.payload["name"])
+        store.ack(delivery)
+    assert sorted(observed) == ["aggregate", "application"]
+
+
+def test_outstanding_includes_unclaimed_and_leased_facts_until_ack(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'pending.sqlite'}")
+    delivery_metadata.create_all(engine)
+    sessions = sessionmaker(engine)
+    store = SQLiteEventStore(sessions)
+    with sessions.begin() as session:
+        store.stage(session, [Discovered("Halley")])
+    pending = store.outstanding("catalogue", Discovered)
+    with sessions() as session:
+        assert len(session.execute(pending).all()) == 1
+    held = store.claim("catalogue", event_name(Discovered))
+    with sessions() as session:
+        assert len(session.execute(pending).all()) == 1
+    store.ack(held)
+    with sessions() as session:
+        assert session.execute(pending).all() == []
+        assert len(session.execute(store.outstanding("another", Discovered)).all()) == 1
+    engine.dispose()

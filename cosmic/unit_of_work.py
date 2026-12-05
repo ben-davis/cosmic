@@ -55,11 +55,13 @@ class SqlAlchemyUnitOfWork(AbstractUnitOfWork):
         self.context = context if context is not None else Context()
         self.collected_events: list[Event] = []
         self._repos: dict[str, AggregateRepository] = {}
+        self._pending: list[Event] = []
         self._tracked: dict[int, Any] = {}
 
     def __enter__(self) -> "SqlAlchemyUnitOfWork":
         self.session = self.session_factory()
         self.collected_events = []
+        self._pending.clear()
         self._tracked = {}
         self._repos = {
             name: repo_cls(self.session, self.context)
@@ -76,6 +78,10 @@ class SqlAlchemyUnitOfWork(AbstractUnitOfWork):
     def require_principal(self) -> str:
         """The acting principal, for handlers that mandate authentication."""
         return self.context.require_principal()
+
+    def record(self, event: Event) -> None:
+        """Record an application fact arising outside a single aggregate."""
+        self._pending.append(event)
 
     def track(self, root):
         """Record a root so its domain events are collected at commit.
@@ -145,7 +151,7 @@ class SqlAlchemyUnitOfWork(AbstractUnitOfWork):
         # the repositories loaded or added. Anything not reached through a
         # repository (or `track`ed explicitly) is not an aggregate root here and
         # contributes nothing.
-        new_events = []
+        new_events = list(self._pending)
         for root in seen_roots:
             if hasattr(root, "pull_events"):
                 new_events.extend(root.pull_events())
@@ -153,9 +159,11 @@ class SqlAlchemyUnitOfWork(AbstractUnitOfWork):
         if self.publisher is not None:
             self.publisher.stage(self.session, new_events)
         self.session.commit()
+        self._pending.clear()
         self.collected_events.extend(new_events)
 
     def rollback(self) -> None:
+        self._pending.clear()
         self.session.rollback()
 
     def collect_new_events(self) -> Iterator[Event]:

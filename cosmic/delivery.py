@@ -115,6 +115,16 @@ class SQLiteEventStore:
         if rows:
             session.execute(events.insert(), rows)
 
+    @staticmethod
+    def outstanding(subscription: str, event_type: type[Event]):
+        """Selectable of committed events still owed to a named subscriber."""
+        completed = select(deliveries.c.event_id).where(
+            deliveries.c.subscription == subscription,
+            deliveries.c.event_id == events.c.id,
+            deliveries.c.completed.is_(True),
+        )
+        return select(events).where(events.c.name == event_name(event_type), ~completed.exists())
+
     def _due(self, subscription: str, event_name: str):
         subscriber = (
             deliveries.c.subscription == subscription,

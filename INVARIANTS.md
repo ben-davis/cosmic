@@ -526,3 +526,8 @@ cosmic/
 ├── contrib/fastapi.py  # optional read adapters (FastAPI only)
 └── testing/            # FakeRepo, InMemoryUnitOfWork, RepositoryContractTests
 ```
+
+An aggregate records facts from its own behavior. When processing an external
+input or a change spanning multiple roots, the application can instead call
+`uow.record(event)`. The SQL and memory units of work stage both kinds of
+facts in the same commit and discard uncommitted facts on rollback.

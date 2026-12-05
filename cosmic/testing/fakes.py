@@ -18,7 +18,7 @@ hand-written copy of this file, all of which this one closes:
 """
 from typing import Any, Optional
 
-from cosmic.domain import Context
+from cosmic.domain import Context, Event
 from cosmic.errors import NotFound
 from cosmic.repositories import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, _decode_cursor, _encode_cursor
 from cosmic.testing.store import MemoryStore
@@ -154,6 +154,7 @@ class InMemoryUnitOfWork:
             raise TypeError("seed the shared MemoryStore instead of individual units of work")
         self.store = store if store is not None else MemoryStore(**items)
         self._durable = store is not None
+        self._pending: list[Event] = []
         self._tracked: dict[int, Any] = {}
         self.collected_events: list = []
         self.committed = False
@@ -175,6 +176,7 @@ class InMemoryUnitOfWork:
     def __enter__(self) -> "InMemoryUnitOfWork":
         self._open_snapshot()
         self.collected_events = []
+        self._pending.clear()
         self._tracked = {}
         self.committed = False
         return self
@@ -184,6 +186,10 @@ class InMemoryUnitOfWork:
 
     def require_principal(self) -> str:
         return self.context.require_principal()
+
+    def record(self, event: Event) -> None:
+        """Record an application fact arising outside a single aggregate."""
+        self._pending.append(event)
 
     def track(self, root):
         self._tracked[id(root)] = root
@@ -202,15 +208,17 @@ class InMemoryUnitOfWork:
         loaded through a repository, has to fail here too or these tests are
         asserting against a more forgiving world than production.
         """
-        events = []
+        events = list(self._pending)
         for root in self._seen_roots():
             if hasattr(root, "pull_events"):
                 events.extend(root.pull_events())
         self._version = self.store._commit(self._version, self._rows, events if self._durable else ())
+        self._pending.clear()
         self.collected_events.extend(events)
         self.committed = True
 
     def rollback(self) -> None:
+        self._pending.clear()
         self._open_snapshot()
         self._tracked.clear()
 
