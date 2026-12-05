@@ -1,6 +1,7 @@
 from abc import ABC, abstractmethod
 from typing import Any, Iterator, Optional
 
+from cosmic.delivery import TransactionalPublisher
 from cosmic.domain import Context, Event
 from cosmic.repositories import AggregateRepository
 
@@ -42,8 +43,15 @@ class SqlAlchemyUnitOfWork(AbstractUnitOfWork):
     #: name → AggregateRepository subclass, built fresh on each `__enter__`.
     repos: dict[str, type[AggregateRepository]] = {}
 
-    def __init__(self, session_factory, context: Optional[Context] = None):
+    def __init__(
+        self,
+        session_factory,
+        context: Optional[Context] = None,
+        *,
+        publisher: TransactionalPublisher | None = None,
+    ):
         self.session_factory = session_factory
+        self.publisher = publisher
         self.context = context if context is not None else Context()
         self.collected_events: list[Event] = []
         self._repos: dict[str, AggregateRepository] = {}
@@ -137,11 +145,15 @@ class SqlAlchemyUnitOfWork(AbstractUnitOfWork):
         # the repositories loaded or added. Anything not reached through a
         # repository (or `track`ed explicitly) is not an aggregate root here and
         # contributes nothing.
+        new_events = []
         for root in seen_roots:
             if hasattr(root, "pull_events"):
-                self.collected_events.extend(root.pull_events())
+                new_events.extend(root.pull_events())
 
+        if self.publisher is not None:
+            self.publisher.stage(self.session, new_events)
         self.session.commit()
+        self.collected_events.extend(new_events)
 
     def rollback(self) -> None:
         self.session.rollback()

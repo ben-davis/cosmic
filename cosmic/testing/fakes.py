@@ -21,6 +21,7 @@ from typing import Any, Optional
 from cosmic.domain import Context
 from cosmic.errors import NotFound
 from cosmic.repositories import DEFAULT_PAGE_SIZE, MAX_PAGE_SIZE, _decode_cursor, _encode_cursor
+from cosmic.testing.store import MemoryStore
 
 
 class FakeRepo:
@@ -144,30 +145,42 @@ class InMemoryUnitOfWork:
     #: name → optional (sort attribute, descending), mirroring the real repos.
     repos: dict[str, Optional[tuple[str, bool]]] = {}
 
-    def __init__(self, context: Optional[Context] = None, **items):
+    def __init__(self, context: Optional[Context] = None, *, store: MemoryStore | None = None, **items):
         self.context = context if context is not None else Context()
         unknown = set(items) - set(self.repos)
         if unknown:
             raise TypeError(f"no such repo(s): {sorted(unknown)}")
-
-        self._repos = {
-            name: FakeRepo(items.get(name), sort=sort)
-            for name, sort in self.repos.items()
-        }
-        for name, repo in self._repos.items():
-            setattr(self, name, repo)
-
+        if store is not None and items:
+            raise TypeError("seed the shared MemoryStore instead of individual units of work")
+        self.store = store if store is not None else MemoryStore(**items)
+        self._durable = store is not None
         self._tracked: dict[int, Any] = {}
         self.collected_events: list = []
         self.committed = False
+        self._open_snapshot()
+
+    def make_repo(self, name: str, items: list) -> FakeRepo:
+        """Override to supply a FakeRepo subclass with domain-specific queries."""
+        return FakeRepo(items, sort=self.repos[name])
+
+    def _open_snapshot(self):
+        self._version, self._rows = self.store._snapshot()
+        self._repos = {}
+        for name in self.repos:
+            repo = self.make_repo(name, self._rows.get(name, []))
+            self._repos[name] = repo
+            self._rows[name] = repo.items
+            setattr(self, name, repo)
 
     def __enter__(self) -> "InMemoryUnitOfWork":
+        self._open_snapshot()
         self.collected_events = []
         self._tracked = {}
+        self.committed = False
         return self
 
     def __exit__(self, *args) -> None:
-        return None
+        self.rollback()
 
     def require_principal(self) -> str:
         return self.context.require_principal()
@@ -189,13 +202,17 @@ class InMemoryUnitOfWork:
         loaded through a repository, has to fail here too or these tests are
         asserting against a more forgiving world than production.
         """
-        self.committed = True
+        events = []
         for root in self._seen_roots():
             if hasattr(root, "pull_events"):
-                self.collected_events.extend(root.pull_events())
+                events.extend(root.pull_events())
+        self._version = self.store._commit(self._version, self._rows, events if self._durable else ())
+        self.collected_events.extend(events)
+        self.committed = True
 
     def rollback(self) -> None:
-        return None
+        self._open_snapshot()
+        self._tracked.clear()
 
     def collect_new_events(self):
         events = list(self.collected_events)

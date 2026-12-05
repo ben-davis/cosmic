@@ -21,14 +21,15 @@ A toolkit of independent pieces that work together:
 - **`Command` / `PartialUpdate` / `Event`** — frozen-dataclass base classes for messages
 - **`Context`** — who is asking; every repository's `scope()` reads it
 - **`apply_changes`** — allowlisted partial update of a root
-- **`MessageBus`** — routes commands to one handler and events to many; `on_error` escalates failed event handlers
+- **`MessageBus`** — dispatches commands and local events and runs named durable subscriptions
+- **`SQLiteEventStore`** — appends a recorded fact in the business transaction and tracks each subscription's progress independently
 - **`AbstractUnitOfWork` / `SqlAlchemyUnitOfWork`** — the transactional boundary; declares its repositories, collects domain events at commit
 - **`AggregateRepository`** — loads a root + its children as a unit, scopes the root, tracks touched roots, and paginates (`list()`)
 - **`serialize` / `serialize_many` / `AggregateSchema` / `Child` / `Ref`** — JSON:API compound-document output
 - **`Envelope` / `Attributes` / `input_model`** — JSON:API write-document input
 - **`Repository` / `UnitOfWork` ports** — Protocols the service layer types against
 - **`cosmic.errors`** — the shared error hierarchy, each carrying the status it means
-- **`cosmic.testing`** — `FakeRepo`, `InMemoryUnitOfWork`, and `RepositoryContractTests`
+- **`cosmic.testing`** — `FakeRepo`, `InMemoryUnitOfWork`, `MemoryStore`, and `RepositoryContractTests`
 - **`cosmic.contrib.fastapi`** — optional read adapters (`cosmic[fastapi]`)
 
 Everything except `contrib` and `testing` is exported from `cosmic/__init__.py`.
@@ -232,7 +233,7 @@ with uow:
     uow.events.get(id)          # built in __enter__ from this UoW's context
 ```
 
-`SqlAlchemyUnitOfWork(session_factory, context=None)`:
+`SqlAlchemyUnitOfWork(session_factory, context=None, *, publisher=None)`:
 - `__enter__` opens a fresh session, resets `collected_events`, and builds one
   repository per `repos` entry against that session and `context`.
 - `__exit__` rolls back and closes the session.
@@ -243,7 +244,8 @@ with uow:
      deleted roots.
   3. `session.flush()`.
   4. Drain `root.pull_events()` from every tracked root.
-  5. `session.commit()`.
+  5. When given an event store, stage one envelope per collected event on the same session.
+  6. Commit the session and make the events available to the local bus.
 - `track(root)` — for a root reached outside a repository.
 - `require_principal()` — delegates to `context`.
 - `collect_new_events()` drains and clears `collected_events`.
@@ -270,7 +272,8 @@ Rules:
 
 ## Message Bus (`message_bus.py`)
 
-The bus is an app-level singleton: a dispatch table. The **UoW is passed at dispatch time**.
+The bus holds the application's handler registrations. Commands receive a fresh
+unit of work at dispatch. Each durable consumer process can build the same bus.
 
 ```python
 bus = MessageBus(on_error=report)
@@ -290,8 +293,8 @@ Behavior of `handle(message, uow=None)`:
   no way to know what else the queue picked up on the way.
 
 Rules:
-- **Command handlers fail loudly**; **event handlers fail soft** — a broken
-  subscriber must not undo a command that already committed.
+- Command handler exceptions propagate to the caller. Local event handler failures
+  are reported through `on_error` and leave an already committed command intact.
 - **Soft failure needs `on_error`.** Without it a permanently broken handler is
   indistinguishable from a working one; this exact gap once hid the fact that no
   background task in the consuming app could be scheduled *at all*. A failing
@@ -299,8 +302,44 @@ Rules:
 - Event handlers get their non-uow dependencies bound at bootstrap (e.g.
   `partial(on_event_created, schedule=..., session_factory=...)`); they do **not**
   receive the command's uow.
-- The bus knows nothing about HTTP, sessions, or FastAPI. It is **sync**: a
-  handler that schedules async work owns the thread→loop handoff itself.
+- `handle` and handlers registered through `register` run synchronously.
+
+### Durable subscribers
+
+Use `bus.subscribe(EventType, async_handler, name="feature.reaction")` for
+independent work that must survive a consumer restart. Supply a delivery source
+when constructing the bus and a transactional publisher to each writing unit of
+work. `SQLiteEventStore` implements both. A unit of work publishes aggregate
+events regardless of which subscribers are online when it commits.
+
+- The event's `event_name` identifies its wire type. The default uses the
+  module and qualified class name. Set a stable explicit name on facts that
+  should outlive Python renames and keep their retained payloads decodable.
+- A stable subscription name identifies one reaction. Worker replicas using the
+  same name share its work. A new name starts at the first retained event of its
+  type. Treat renaming a subscription as a replay.
+- `await bus.run()` polls for work until cancelled. `await bus.drain()` returns
+  the number of deliveries attempted after no more are ready. Both await the same
+  registered handlers, including reactions to events those handlers commit.
+- The store leases a delivery to one worker and acknowledges success. A failed
+  attempt is reported and becomes available again after backoff. An expired
+  lease can be reclaimed. The old lease token cannot acknowledge the new claim.
+  `clock`, `lease_seconds`, and the worker's `concurrency` control these tests
+  and runtime limits. Give independently invoked handlers separate units of work.
+- Delivery is at least once. A crash after a remote effect and before its
+  acknowledgment can repeat the effect. `current_event_id()` returns the stable
+  event ID inside a handler. When a provider supports idempotency, use a key
+  scoped to the effect plus that ID.
+- Pin `cosmic.delivery.schema_v1` in the application's initial migration. Use
+  `delivery_metadata` for Alembic autogenerate against the current schema.
+  SQLite retains event payloads and completed subscription receipts. Set an
+  application's retention policy with the required catch-up window in mind.
+
+The interfaces for another backend are `TransactionalPublisher.stage`, which
+receives the writing session, and `DeliverySource.claim/ack/retry`. A remote
+broker adapter needs a transactional relay when the business data lives in a
+different database. The publisher and the delivery source can therefore be
+different objects. See [the runnable example](EXAMPLE.md).
 
 ---
 
@@ -401,8 +440,13 @@ in `repos`". Those names are already written down once, on the app's UoW subclas
 
 - **`FakeRepo`** — an `AggregateRepository` over a list: same `seen` tracking, same
   `find_one`, and **real keyset pagination** using the same cursor codec.
-- **`InMemoryUnitOfWork`** — declares `repos` the same way, drains events from the
-  same place, same `context` / `require_principal` / `track`.
+- **`InMemoryUnitOfWork`** — declares `repos`, tracks touched roots, and uses
+  private snapshots for declared repositories. A shared `MemoryStore` commits
+  those snapshots and their event envelopes together. Rollback leaves the
+  committed store unchanged. Overlapping writes from a stale snapshot must retry.
+- **`MemoryStore`** — the in-memory delivery source used by the real bus's
+  `run()` and `drain()`. A test can start a fresh bus over the same store to
+  exercise consumer restart and advance its injected clock to exercise retries.
 - **`RepositoryContractTests`** — a mixin an app runs against both implementations.
 
 **Why these ship with the library.** A double whose semantics drift from the real
@@ -445,7 +489,6 @@ same repositories — and therefore the same scope — as the writes beside them
 - No generic non-aggregate repository. The aggregate repo is the only path, so
   nothing can quietly reach a child entity without going through its root.
 - No JSON:API **routing** / route generation.
-- No async dispatch. The bus is sync; scheduling async work is the app's job.
 
 ---
 
@@ -456,6 +499,8 @@ same repositories — and therefore the same scope — as the writes beside them
 - `tests/test_repository_contract.py` — the shipped contract suite, run against
   `FakeRepo` and the real repository.
 - `tests/test_in_memory_uow.py` — the fake UoW's event-draining semantics.
+- `tests/test_event_store_contract.py` — one transaction, retry, and ownership
+  contract exercised against memory and SQLite.
 - `tests/test_documents.py` — `input_model` + `Envelope`.
 - `tests/test_serialization.py` — compound documents (`Child` bodies vs `Ref` links) + pagination links.
 - `tests/test_repositories.py` — scoping, `get`/`list` agreement, keyset pagination.
@@ -472,6 +517,7 @@ cosmic/
 ├── domain.py           # Command, PartialUpdate, Event, Context, AggregateRoot, apply_changes
 ├── errors.py           # CosmicError hierarchy, each with a `status`
 ├── message_bus.py      # MessageBus (handle(message, uow))
+├── delivery.py         # Transactional publication, SQLite delivery, lease contracts
 ├── unit_of_work.py     # AbstractUnitOfWork, SqlAlchemyUnitOfWork (declarative `repos`)
 ├── repositories/       # AggregateRepository, cursor helpers
 ├── serialization.py    # AggregateSchema, Child, Ref, serialize, serialize_many

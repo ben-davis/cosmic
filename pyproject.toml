@@ -1,6 +1,6 @@
 [tool.poetry]
 name = "cosmic"
-version = "1.0.0"
+version = "1.1.0"
 description = "A cosmicpython-style aggregate framework: message bus, unit of work, aggregate repositories, and a JSON:API compound-document serializer."
 authors = ["Ben Davis <ben@bencdavis.com>"]
 packages = [

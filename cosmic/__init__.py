@@ -1,3 +1,4 @@
+from cosmic.delivery import SQLiteEventStore, current_event_id, delivery_metadata
 from cosmic.documents import Attributes, Envelope, input_model
 from cosmic.domain import (
     AggregateRoot,
@@ -52,6 +53,9 @@ __all__ = [
     "ConflictError",
     # machinery
     "MessageBus",
+    "SQLiteEventStore",
+    "current_event_id",
+    "delivery_metadata",
     "Repository",
     "UnitOfWork",
     "AggregateRepository",
